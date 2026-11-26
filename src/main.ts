@@ -20,8 +20,14 @@ const DIGIT_W = 4, DIGIT_H = 7;
 const FAR = 32767;
 /** The snake hits the digits at this point of the minute, ms; the rest of the minute it blinks. */
 const CRASH_AT = 59000;
-/** Steps the snake wanders before it turns for the digits, on top of the shortest way there. */
-const SLACK = 14;
+/** In the last this many ms of the snake's run, the next apple is the last one: the bait. */
+const BAIT_MS = 8000;
+/** With this few steps to the bait, the next apple is put where the snake gets it in time. */
+const LAST_RUN = 60;
+/** The bait comes anyway once the snake is this many spare steps from crashing. */
+const BAIT_LATE = 15;
+/** While it has time to spare, the snake keeps about this far from the bait, looking for a way in. */
+const CIRCLE = 7;
 /** A snake starting later than this many steps before the crash is not worth showing. */
 const MIN_RUN = 20;
 const DFS_NODES = 2000;
@@ -188,16 +194,15 @@ interface Dfs {
   body: number[];
   occ: Uint8Array;
   path: number[];
-  /** The tail each step dropped, or -1 for the step that ate the apple. */
+  /** The tail each step dropped. */
   popped: number[];
   order: number[][];
   idx: number[];
-  apple: number;
   nodes: number;
 }
 
 // stages of a plan, and what the search is doing for the feeding stage
-const Stage = { Dist: 0, Place: 1, Feed: 2, End: 3, Late: 4 };
+const Stage = { Dist: 0, Place: 1, Feed: 2, Bait: 3, BaitDist: 4, End: 5, Late: 6 };
 const Task = { None: 0, Apple: 1, Safe: 2, Tail: 3 };
 
 interface Plan {
@@ -210,15 +215,23 @@ interface Plan {
   body0: number[];
   /** Where the head is after each step. */
   heads: number[];
-  /** The apple on the panel, then each one that comes after an apple is eaten. */
+  /** Apples in order, and the step index (into heads) each shows from; -1 is no apple. Each one
+   * stays until the next shows, or until the snake eats it. */
   apples: number[];
+  appleFrom: number[];
   done: boolean;
   // the planner's own state
   rnd: () => number;
   stage: number;
   body: number[];
   apple: number;
-  /** The distance pass: its queue, and where it is. */
+  /** With this few steps left, the next apple is the last one: the bait in the digits. */
+  baitAt: number;
+  /** The lit pixel the snake hits, next to the bait. */
+  target: number;
+  /** Steps from a cell to the target. */
+  tDist: Int16Array | null;
+  /** A distance pass: its queue, and where it is. */
   dHead: number;
   dTail: number;
   dQueue: Int16Array;
@@ -229,61 +242,59 @@ interface Plan {
 }
 
 const remaining = (p: Plan): number => p.crash - (p.start + p.heads.length) + 1;
+const manhattan = (a: number, b: number): number => Math.abs(CX[a] - CX[b]) + Math.abs(CY[a] - CY[b]);
 
 /** At least this many steps from c to a crash, for a snake that has r steps left: a way to a
  * pixel is always odd or always even in length, so the nearest pixel may not do and the next
  * one is a step further at least. */
 const crashDist = (f: Face, c: number, r: number): number => f.dist[c] + ((f.dist[c] ^ r) & 1);
 
-function spawnApple(p: Plan): void {
+function showApple(p: Plan, c: number): void {
+  p.apple = c;
+  p.apples.push(c);
+  p.appleFrom.push(p.heads.length);
+}
+
+/** A new apple, between minD and maxD cells from the head as the crow flies. */
+function spawnApple(p: Plan, minD: number, maxD: number): void {
   const head = p.body[p.body.length - 1];
-  const hx = head % W, hy = (head / W) | 0;
   for (let i = 0; i < 300; i++) {
     const c = (p.rnd() * N) | 0;
     if (p.face.box[c] || p.body.indexOf(c) >= 0) continue;
-    if (Math.abs((c % W) - hx) + Math.abs(((c / W) | 0) - hy) < 6) continue;
-    p.apple = c;
-    p.apples.push(c);
+    const m = manhattan(c, head);
+    // the range may have no free cell: after 200 tries any distance will do
+    if (m < 6 || (i < 200 && (m < minD || m > maxD))) continue;
+    showApple(p, c);
     return;
   }
-  p.apple = -1;
+  showApple(p, -1);
 }
 
 function append(p: Plan, c: number): void {
   p.heads.push(c);
   p.body.push(c);
-  if (c !== p.apple) p.body.shift();
-  // the last stretch is planned exactly: an apple eaten there is not replaced
-  else if (p.stage !== Stage.Feed) p.apple = -1;
-  else spawnApple(p);
+  if (c !== p.apple) { p.body.shift(); return; }
+  // eaten: late in the minute the next apple is the bait
+  const r = remaining(p);
+  if (r <= p.baitAt) { showApple(p, -1); p.stage = Stage.Bait; }
+  // the one before the bait: near enough to be eaten in time, far enough to be eaten late
+  else if (r <= p.baitAt + LAST_RUN) spawnApple(p, r - p.baitAt + 2, r - ((p.baitAt * 0.6) | 0));
+  else spawnApple(p, 0, FAR);
 }
 
 /** A plan for the minute with this text, starting at step start. Cheap: the work is in advance(). */
 function newPlan(text: string, stepMs: number, start: number, rnd: () => number): Plan {
   const crash = Math.floor(CRASH_AT / stepMs);
   return {
-    face: makeFace(text, rnd), start, crash, body0: [], heads: [], apples: [], done: crash - start < MIN_RUN,
-    rnd, stage: Stage.Dist, body: [], apple: -1, dHead: 0, dTail: 0, dQueue: new Int16Array(N),
-    task: Task.None, pending: null, dfs: null, tries: 0,
+    face: makeFace(text, rnd), start, crash, body0: [], heads: [], apples: [], appleFrom: [], done: crash - start < MIN_RUN,
+    rnd, stage: Stage.Dist, body: [], apple: -1, baitAt: Math.floor(BAIT_MS / stepMs), target: -1, tDist: null,
+    dHead: 0, dTail: 0, dQueue: new Int16Array(N), task: Task.None, pending: null, dfs: null, tries: 0,
   };
 }
 
-/** Distances to the digits, breadth-first from every pixel the snake can crash into. */
-function distances(p: Plan, until: number): void {
-  const f = p.face, q = p.dQueue, d = f.dist;
-  if (p.dTail === 0) {
-    // a crash target is a lit pixel with a free cell next to it
-    for (let y = f.y; y < f.y + DIGIT_H; y++) {
-      for (let x = f.x; x < f.x + f.w; x++) {
-        const c = y * W + x;
-        if (!f.lit[c]) continue;
-        for (let k = 0; k < 4; k++) {
-          const v = NB[c * 4 + k];
-          if (v >= 0 && !f.box[v]) { d[c] = 0; q[p.dTail++] = c; break; }
-        }
-      }
-    }
-  }
+/** Breadth-first distances from the cells already queued, through the free cells; true when done. */
+function spread(p: Plan, d: Int16Array, until: number): boolean {
+  const f = p.face, q = p.dQueue;
   let h = p.dHead, t = p.dTail, n = 0;
   while (h < t) {
     if ((++n & 15) === 0 && Date.now() >= until) break;
@@ -297,7 +308,26 @@ function distances(p: Plan, until: number): void {
   }
   p.dHead = h;
   p.dTail = t;
-  if (h >= t) p.stage = Stage.Place;
+  return h >= t;
+}
+
+/** Distances to the digits, from every pixel the snake can crash into. */
+function distances(p: Plan, until: number): void {
+  const f = p.face, d = f.dist;
+  if (p.dTail === 0) {
+    // a crash target is a lit pixel with a free cell next to it
+    for (let y = f.y; y < f.y + DIGIT_H; y++) {
+      for (let x = f.x; x < f.x + f.w; x++) {
+        const c = y * W + x;
+        if (!f.lit[c]) continue;
+        for (let k = 0; k < 4; k++) {
+          const v = NB[c * 4 + k];
+          if (v >= 0 && !f.box[v]) { d[c] = 0; p.dQueue[p.dTail++] = c; break; }
+        }
+      }
+    }
+  }
+  if (spread(p, d, until)) p.stage = Stage.Place;
 }
 
 /** A short snake somewhere with room ahead and time enough to reach the digits. */
@@ -314,26 +344,27 @@ function place(p: Plan): void {
     if (!ok || crashDist(f, head, r) > r - 12) continue;
     p.body0 = [tail, mid, head];
     p.body = p.body0.slice();
-    spawnApple(p);
+    // a snake started late in the minute goes for the bait at once
+    if (r <= p.baitAt) { showApple(p, -1); p.stage = Stage.Bait; }
+    else spawnApple(p, 0, FAR);
     return;
   }
   p.done = true;
 }
 
-/** Should the snake stop eating and turn for the digits? */
-function timeToEnd(p: Plan): boolean {
-  const head = p.body[p.body.length - 1], r = remaining(p);
-  return r - crashDist(p.face, head, r) <= SLACK;
-}
-
 /** Eat apples: a way to the apple, then a check that the snake can still reach its own tail
- * after eating it (then it cannot be trapped). With no safe way, follow the tail for a step. */
+ * after eating it (then it cannot be trapped). With no safe way, follow the tail for a step.
+ * If time runs short before the last apple is eaten, the bait takes its place. */
 function feed(p: Plan, until: number): void {
   const f = p.face;
+  const short = (): boolean => {
+    const r = remaining(p);
+    return r - crashDist(f, p.body[p.body.length - 1], r) <= BAIT_LATE;
+  };
   // another plan used the search in between: start this task again
   if (p.task !== Task.None && owner !== p) p.task = Task.None;
   if (p.task === Task.None) {
-    if (timeToEnd(p)) { p.stage = Stage.End; return; }
+    if (short()) { p.stage = Stage.Bait; return; }
     if (p.apple >= 0) { searchBegin(p, f, p.body, p.apple, null, -1); p.task = Task.Apple; }
     else { searchBegin(p, f, p.body, p.body[0], null, -1); p.task = Task.Tail; }
   }
@@ -357,8 +388,8 @@ function feed(p: Plan, until: number): void {
       const path = p.pending as number[];
       p.pending = null;
       p.task = Task.None;
-      for (let i = 0; i < path.length; i++) {
-        if (timeToEnd(p)) { p.stage = Stage.End; return; }
+      for (let i = 0; i < path.length && p.stage === Stage.Feed; i++) {
+        if (short()) { p.stage = Stage.Bait; return; }
         append(p, path[i]);
       }
       return;
@@ -372,21 +403,79 @@ function feed(p: Plan, until: number): void {
   const path = searchPath();
   p.task = Task.None;
   if (path) append(p, path[0]);
-  else p.stage = Stage.End;
+  else p.stage = Stage.Bait;
 }
 
-/** Where the head may go next, best first: on straight, away from its own body, a little
+/** The last apple goes into a gap in the time, between digits or inside one, a few cells in from
+ * the edge of the clock. The snake goes for the gap and turns in a cell too early: into the lit
+ * pixel next to it. */
+function bait(p: Plan): void {
+  const f = p.face, head = p.body[p.body.length - 1], r = remaining(p);
+  // a gap: a column of dark cells open at the top or bottom edge of the clock, with a lit
+  // pixel beside its mouth that the snake can run into from outside
+  const spots: number[] = [];
+  for (let side = 0; side < 2; side++) {
+    const edge = side === 0 ? f.y : f.y + DIGIT_H - 1, out = side === 0 ? edge - 1 : edge + 1, dy = side === 0 ? 1 : -1;
+    if (out < 0 || out >= H) continue;
+    for (let x = f.x; x < f.x + f.w; x++) {
+      if (f.lit[edge * W + x]) continue;
+      let depth = 0;
+      while (depth < DIGIT_H && !f.lit[(edge + dy * depth) * W + x]) depth++;
+      if (depth < 3) continue;
+      const apple = (edge + dy * (2 + ((p.rnd() * Math.min(2, depth - 2)) | 0))) * W + x;
+      for (const tx of [x - 1, x + 1]) {
+        if (tx < f.x || tx >= f.x + f.w || !f.lit[edge * W + tx]) continue;
+        spots.push(apple, edge * W + tx, out * W + tx);
+      }
+    }
+  }
+  // one the snake has time to reach, the farther the better (it gets there with less to spare)
+  let best = -1, bestScore = -FAR;
+  for (let i = 0; i < spots.length; i += 3) {
+    const m = manhattan(head, spots[i + 2]) + 1;
+    // a way to a cell is always odd or always even in length: the side of the gap that fits
+    const sc = (m <= r - 4 ? m + p.rnd() * 20 : -m) - ((m ^ r) & 1) * 1000;
+    if (sc > bestScore) { bestScore = sc; best = i; }
+  }
+  const d = new Int16Array(N).fill(FAR);
+  p.tDist = d;
+  p.dHead = p.dTail = 0;
+  if (best >= 0) {
+    showApple(p, spots[best]);
+    p.target = spots[best + 1];
+    d[p.target] = 0;
+    p.dQueue[p.dTail++] = p.target;
+  } else {
+    // no gap: any lit pixel, and no apple
+    p.target = -1;
+    for (let c = 0; c < N; c++) if (f.dist[c] === 0) { d[c] = 0; p.dQueue[p.dTail++] = c; }
+  }
+  p.stage = Stage.BaitDist;
+}
+
+function baitDist(p: Plan, until: number): void {
+  if (!spread(p, p.tDist as Int16Array, until)) return;
+  // a way to the target is always odd or always even in length
+  const head = p.body[p.body.length - 1], dh = (p.tDist as Int16Array)[head];
+  if ((dh ^ remaining(p)) & 1) p.crash--;
+  p.stage = Stage.End;
+}
+
+/** Where the head may go next, best first: on straight, away from its own body, keeping its
+ * distance from the bait while there is time to spare (looking for a way in), and a little
  * random so no two minutes end the same. */
-function dfsOptions(p: Plan, occ: Uint8Array, c: number, from: number): number[] {
+function dfsOptions(p: Plan, occ: Uint8Array, c: number, from: number, r: number): number[] {
+  const td = p.tDist as Int16Array;
   let d = 0;
   for (; d < 4; d++) if (NB[from * 4 + d] === c) break;
   const out: number[] = [], score: number[] = [];
+  const want = Math.min(r - 1, CIRCLE);
   for (const k of [d, (d + 1) & 3, (d + 3) & 3]) {
     const v = NB[c * 4 + k];
     if (v < 0) continue;
     let touch = 0;
     for (let j = 0; j < 4; j++) { const u = NB[v * 4 + j]; if (u >= 0 && u !== c && occ[u]) touch++; }
-    const sc = (k === d ? 1.2 : 0) - touch + p.rnd();
+    const sc = (k === d ? 1.2 : 0) - touch - 0.3 * Math.abs(td[v] - want) + p.rnd();
     let i = out.length;
     while (i > 0 && score[i - 1] < sc) i--;
     out.splice(i, 0, v);
@@ -395,48 +484,48 @@ function dfsOptions(p: Plan, occ: Uint8Array, c: number, from: number): number[]
   return out;
 }
 
-/** The last stretch: exactly the steps left, ending in a lit pixel, by depth-first search with
- * the distance to the digits as the bound. An apple on the way is eaten and not replaced. */
+/** The last stretch: exactly the steps left, ending in the target, by depth-first search with
+ * the distance to the target as the bound. */
 function endgame(p: Plan, until: number): void {
-  const f = p.face, r0 = remaining(p);
+  const f = p.face, r0 = remaining(p), td = p.tDist as Int16Array;
   if (!p.dfs) {
     const body = p.body.slice(), occ = new Uint8Array(N);
     for (let k = 0; k < body.length; k++) occ[body[k]]++;
-    p.dfs = { body, occ, path: [], popped: [], order: [dfsOptions(p, occ, body[body.length - 1], body[body.length - 2])], idx: [0], apple: p.apple, nodes: 0 };
+    p.dfs = { body, occ, path: [], popped: [], order: [dfsOptions(p, occ, body[body.length - 1], body[body.length - 2], r0)], idx: [0], nodes: 0 };
   }
   const s = p.dfs, body = s.body, occ = s.occ, path = s.path, popped = s.popped, order = s.order, idx = s.idx;
-  let ok = false, failed = false, n = 0;
+  let ok = false, n = 0;
   while (true) {
-    if (++s.nodes > DFS_NODES) { failed = true; break; }
+    if (++s.nodes > DFS_NODES) break;
     if ((++n & 15) === 0 && Date.now() >= until) return;
     const d = path.length;
     if (idx[d] >= order[d].length) {
-      if (d === 0) { failed = true; break; }
+      if (d === 0) break;
       order.pop();
       idx.pop();
       const c = path.pop() as number;
       body.pop();
       occ[c]--;
       const t = popped.pop() as number;
-      if (t < 0) s.apple = p.apple;
-      else { body.unshift(t); occ[t]++; }
+      body.unshift(t);
+      occ[t]++;
       continue;
     }
     const c = order[d][idx[d]++], r = r0 - d - 1;
     if (r === 0) {
-      if (f.lit[c]) { path.push(c); ok = true; break; }
+      if (td[c] === 0) { path.push(c); ok = true; break; }
       continue;
     }
-    if (f.box[c] || crashDist(f, c, r) > r) continue;
-    const eat = c === s.apple;
-    if (occ[c] !== 0 && !(c === body[0] && occ[c] === 1 && !eat)) continue;
-    if (eat) { s.apple = -1; popped.push(-1); }
-    else { const t = body.shift() as number; occ[t]--; popped.push(t); }
+    if (f.box[c] || td[c] > r || ((td[c] ^ r) & 1)) continue;
+    if (occ[c] !== 0 && !(c === body[0] && occ[c] === 1)) continue;
+    const t = body.shift() as number;
+    occ[t]--;
+    popped.push(t);
     const from = body[body.length - 1];
     body.push(c);
     occ[c]++;
     path.push(c);
-    order.push(dfsOptions(p, occ, c, from));
+    order.push(dfsOptions(p, occ, c, from, r));
     idx.push(0);
   }
   p.dfs = null;
@@ -445,17 +534,19 @@ function endgame(p: Plan, until: number): void {
     p.done = true;
     return;
   }
-  // no luck: aim a step earlier each time, which also lets the other half of the pixels in
-  if (failed && ++p.tries < DFS_TRIES) p.crash--;
-  if (failed && p.tries >= DFS_TRIES) {
-    // no exact way found: crash as soon as it can, and blink a little longer
-    p.stage = Stage.Late;
-    searchBegin(p, f, p.body, -1, f.lit, -1);
-  }
+  // no luck: aim two steps earlier (a way there is always odd or always even)
+  if (++p.tries < DFS_TRIES && r0 > td[p.body[p.body.length - 1]] + 2) { p.crash -= 2; return; }
+  // no exact way found: crash as soon as it can, and blink a little longer
+  p.stage = Stage.Late;
+  if (p.target >= 0) searchBegin(p, f, p.body, p.target, null, -1);
+  else searchBegin(p, f, p.body, -1, f.lit, -1);
 }
 
 function late(p: Plan, until: number): void {
-  if (owner !== p) searchBegin(p, p.face, p.body, -1, p.face.lit, -1);
+  if (owner !== p) {
+    if (p.target >= 0) searchBegin(p, p.face, p.body, p.target, null, -1);
+    else searchBegin(p, p.face, p.body, -1, p.face.lit, -1);
+  }
   if (!searchRun(until)) return;
   const path = searchPath();
   if (path) for (let i = 0; i < path.length; i++) append(p, path[i]);
@@ -470,6 +561,8 @@ function advance(p: Plan, until: number): void {
     if (p.stage === Stage.Dist) distances(p, until);
     else if (p.stage === Stage.Place) place(p);
     else if (p.stage === Stage.Feed) feed(p, until);
+    else if (p.stage === Stage.Bait) bait(p);
+    else if (p.stage === Stage.BaitDist) baitDist(p, until);
     else if (p.stage === Stage.End) endgame(p, until);
     else late(p, until);
   } while (Date.now() < until);
@@ -609,11 +702,13 @@ function main(): void {
     // a plan made at start-up places its snake a little later
     if (hi === 0 && body.length !== p.body0.length) body = p.body0.slice();
     // catch up with the plan; a plan running late makes the snake wait
+    const nextApple = (): void => { while (ai + 1 < p.apples.length && p.appleFrom[ai + 1] <= hi) ai++; };
+    nextApple();
     while (hi < p.heads.length && p.start + hi <= step) {
       const c = p.heads[hi++];
       body.push(c);
-      if (c === p.apples[ai]) ai++;
-      else body.shift();
+      if (c !== p.apples[ai]) body.shift();
+      nextApple();
     }
     const crashed = p.done && body.length > 0 && hi === p.heads.length && p.start + hi - 1 >= p.crash;
     const crashMs = (p.crash + 1) * s.stepMs;
@@ -622,7 +717,7 @@ function main(): void {
     let req: string | null = null;
     if (key !== lastKey) {
       lastKey = key;
-      const data = paint(p.face, body, ai < p.apples.length ? p.apples[ai] : -1, !hidden);
+      const data = paint(p.face, body, ai < p.apples.length && p.appleFrom[ai] <= hi ? p.apples[ai] : -1, !hidden);
       req = '{"application_name":"' + APP + '","priority":50,"elements":[{"id":"f","type":"xpmbitmap","x":0,"y":0,"align":"top_left","data":"' + data + '"}]}';
     }
     if (req) {
