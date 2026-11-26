@@ -1,0 +1,689 @@
+// Snake Clock for the BUSY Bar.
+//
+// The time stands somewhere on the panel, and a snake crawls around it eating apples. Near the
+// end of the minute it runs into the digits, blinks, and at :00 the next minute starts over with
+// the new time in a new place and a short snake.
+//
+// A minute is planned ahead, move by move, in small slices between frames: the next minute is
+// known in advance, so its plan is ready before it starts. Playing a plan is cheap: one 72x16
+// XPM bitmap per step.
+
+import manifest from "./appmeta/manifest.json";
+
+const APP = manifest.id;
+const API = "http://localhost/api";
+
+// ---- planner: from here to "end planner" also runs on the Mac (tools/check.mjs) -------------
+
+const W = 72, H = 16, N = W * H;
+const DIGIT_W = 4, DIGIT_H = 7;
+const FAR = 32767;
+/** The snake hits the digits at this point of the minute, ms; the rest of the minute it blinks. */
+const CRASH_AT = 59000;
+/** Steps the snake wanders before it turns for the digits, on top of the shortest way there. */
+const SLACK = 14;
+/** A snake starting later than this many steps before the crash is not worth showing. */
+const MIN_RUN = 20;
+const DFS_NODES = 2000;
+const DFS_TRIES = 8;
+
+/** Square digits with filled corners, 4x7, built from segments; "1" is a column with a flag. */
+const SEGMENTS = ["abcdef", "bc", "abged", "abgcd", "fgbc", "afgcd", "afgedc", "abc", "abcdefg", "abcdfg"];
+const GLYPHS: Uint8Array[] = SEGMENTS.map((segs, n) => {
+  const g = new Uint8Array(DIGIT_W * DIGIT_H);
+  const fill = (x: number, y: number, w: number, h: number): void => {
+    for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) g[j * DIGIT_W + i] = 1;
+  };
+  if (n === 1) {
+    fill(1, 0, 1, DIGIT_H);
+    fill(0, 0, 1, 1);
+    return g;
+  }
+  for (let k = 0; k < segs.length; k++) {
+    const s = segs[k];
+    if (s === "a") fill(0, 0, 4, 1);
+    else if (s === "g") fill(0, 3, 4, 1);
+    else if (s === "d") fill(0, 6, 4, 1);
+    else if (s === "f") fill(0, 0, 1, 4);
+    else if (s === "b") fill(3, 0, 1, 4);
+    else if (s === "e") fill(0, 3, 1, 4);
+    else fill(3, 3, 1, 4);
+  }
+  return g;
+});
+
+/** Neighbours: right, down, left, up; -1 off the panel. The opposite of d is d ^ 2. */
+const NB = new Int16Array(N * 4);
+for (let c = 0; c < N; c++) {
+  const x = c % W, y = (c / W) | 0;
+  NB[c * 4] = x < W - 1 ? c + 1 : -1;
+  NB[c * 4 + 1] = y < H - 1 ? c + W : -1;
+  NB[c * 4 + 2] = x > 0 ? c - 1 : -1;
+  NB[c * 4 + 3] = y > 0 ? c - W : -1;
+}
+
+interface Face {
+  text: string;
+  /** The rectangle the time takes: the snake never goes in, except to crash. */
+  x: number;
+  y: number;
+  w: number;
+  box: Uint8Array;
+  lit: Uint8Array;
+  /** Steps from a cell to the nearest lit pixel it can crash into. Filled in by the planner, a
+   * slice at a time. */
+  dist: Int16Array;
+}
+
+/** "12:34" or "9:41": a digit takes 5 columns with its gap, the colon 2. */
+function textWidth(text: string): number {
+  let w = 0;
+  for (let i = 0; i < text.length; i++) w += text[i] === ":" ? 2 : 5;
+  return w - 1;
+}
+
+function makeFace(text: string, rnd: () => number): Face {
+  const w = textWidth(text);
+  // flush with an edge, or at least two cells off it: no one-cell corridors along the panel
+  const place = (span: number): number => {
+    const opts = [0, span];
+    for (let v = 2; v <= span - 2; v++) opts.push(v);
+    return opts[(rnd() * opts.length) | 0];
+  };
+  const fx = place(W - w), fy = place(H - DIGIT_H);
+  const box = new Uint8Array(N), lit = new Uint8Array(N);
+  for (let y = fy; y < fy + DIGIT_H; y++) for (let x = fx; x < fx + w; x++) box[y * W + x] = 1;
+  let x = fx;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === ":") {
+      lit[(fy + 1) * W + x] = lit[(fy + 4) * W + x] = 1;
+      x += 2;
+      continue;
+    }
+    const g = GLYPHS[+text[i]];
+    for (let j = 0; j < DIGIT_H; j++) for (let k = 0; k < DIGIT_W; k++) if (g[j * DIGIT_W + k]) lit[(fy + j) * W + x + k] = 1;
+    x += 5;
+  }
+  return { text, x: fx, y: fy, w, box, lit, dist: new Int16Array(N).fill(FAR) };
+}
+
+// The bar runs this a few thousand times slower than a laptop: a search over the panel takes a
+// few hundred ms there. Every search can stop when its time is up and go on in the next slice.
+
+/** A best-first search from the head of a snake, one at a time. Cells are taken by the steps so
+ * far plus the steps left as the crow flies, newest first among equals, so it heads for the goal
+ * and runs straight where it can: a few dozen cells instead of the whole panel. The path is not
+ * always the shortest, and needs not be. A body cell k from the tail is gone after k + 1 steps,
+ * so a head that gets there later may pass. */
+const CX = new Int16Array(N), CY = new Int16Array(N);
+for (let c = 0; c < N; c++) { CX[c] = c % W; CY[c] = (c / W) | 0; }
+const MAXF = N + W + H;
+/** Cells waiting, as a list per f = steps + estimate: bucket[f] is the first, link[c] the next. */
+const bucket = new Int16Array(MAXF);
+const link = new Int16Array(N);
+const prev = new Int16Array(N);
+const depth = new Int16Array(N);
+const seen = new Int32Array(N);
+const occK = new Int16Array(N);
+const occS = new Int32Array(N);
+let stamp = 0;
+let owner: object | null = null;
+let sGoal = -1, sLit: Uint8Array | null = null, sAvoid = -1, sBox: Uint8Array = new Uint8Array(0);
+let sF = 0, sFound = -1, sStart = 0;
+
+function searchBegin(who: object, f: Face, body: number[], goal: number, lit: Uint8Array | null, avoid: number): void {
+  owner = who;
+  stamp++;
+  for (let k = 0; k < body.length; k++) { occK[body[k]] = k + 1; occS[body[k]] = stamp; }
+  sStart = body[body.length - 1];
+  bucket.fill(-1);
+  sF = goal >= 0 ? Math.abs(CX[sStart] - CX[goal]) + Math.abs(CY[sStart] - CY[goal]) : 0;
+  bucket[sF] = sStart;
+  link[sStart] = -1;
+  seen[sStart] = stamp;
+  depth[sStart] = 0;
+  sFound = -1;
+  sGoal = goal;
+  sLit = lit;
+  sAvoid = avoid;
+  sBox = f.box;
+}
+
+/** Go on until the goal is found, the cells run out (true) or the time is up (false). */
+function searchRun(until: number): boolean {
+  const box = sBox, lit = sLit, goal = sGoal, avoid = sAvoid, st = stamp;
+  const gx = goal >= 0 ? CX[goal] : 0, gy = goal >= 0 ? CY[goal] : 0;
+  let f = sF, n = 0;
+  while (true) {
+    while (f < MAXF && bucket[f] < 0) f++;
+    if (f >= MAXF) { sF = f; return true; }
+    if ((++n & 15) === 0 && Date.now() >= until) { sF = f; return false; }
+    const u = bucket[f];
+    bucket[f] = link[u];
+    const tt = depth[u] + 1, b = u * 4;
+    for (let k = 0; k < 4; k++) {
+      const v = NB[b + k];
+      if (v < 0 || seen[v] === st) continue;
+      if (occS[v] === st && occK[v] > tt) continue;
+      if (v === goal || (lit !== null && lit[v] === 1)) { prev[v] = u; sFound = v; sF = f; return true; }
+      if (box[v] === 1 || v === avoid) continue;
+      seen[v] = st;
+      prev[v] = u;
+      depth[v] = tt;
+      const fv = goal >= 0 ? tt + Math.abs(CX[v] - gx) + Math.abs(CY[v] - gy) : tt;
+      link[v] = bucket[fv];
+      bucket[fv] = v;
+    }
+  }
+}
+
+function searchPath(): number[] | null {
+  if (sFound < 0) return null;
+  const path: number[] = [];
+  for (let c = sFound; c !== sStart; c = prev[c]) path.push(c);
+  return path.reverse();
+}
+
+interface Dfs {
+  body: number[];
+  occ: Uint8Array;
+  path: number[];
+  /** The tail each step dropped, or -1 for the step that ate the apple. */
+  popped: number[];
+  order: number[][];
+  idx: number[];
+  apple: number;
+  nodes: number;
+}
+
+// stages of a plan, and what the search is doing for the feeding stage
+const Stage = { Dist: 0, Place: 1, Feed: 2, End: 3, Late: 4 };
+const Task = { None: 0, Apple: 1, Safe: 2, Tail: 3 };
+
+interface Plan {
+  face: Face;
+  /** Step of heads[0]; a step is stepMs long and step 0 starts the minute. */
+  start: number;
+  /** The step the head goes into the digits. */
+  crash: number;
+  /** The snake before heads[0], tail first; empty until placed, and when there is no snake. */
+  body0: number[];
+  /** Where the head is after each step. */
+  heads: number[];
+  /** The apple on the panel, then each one that comes after an apple is eaten. */
+  apples: number[];
+  done: boolean;
+  // the planner's own state
+  rnd: () => number;
+  stage: number;
+  body: number[];
+  apple: number;
+  /** The distance pass: its queue, and where it is. */
+  dHead: number;
+  dTail: number;
+  dQueue: Int16Array;
+  task: number;
+  pending: number[] | null;
+  dfs: Dfs | null;
+  tries: number;
+}
+
+const remaining = (p: Plan): number => p.crash - (p.start + p.heads.length) + 1;
+
+/** At least this many steps from c to a crash, for a snake that has r steps left: a way to a
+ * pixel is always odd or always even in length, so the nearest pixel may not do and the next
+ * one is a step further at least. */
+const crashDist = (f: Face, c: number, r: number): number => f.dist[c] + ((f.dist[c] ^ r) & 1);
+
+function spawnApple(p: Plan): void {
+  const head = p.body[p.body.length - 1];
+  const hx = head % W, hy = (head / W) | 0;
+  for (let i = 0; i < 300; i++) {
+    const c = (p.rnd() * N) | 0;
+    if (p.face.box[c] || p.body.indexOf(c) >= 0) continue;
+    if (Math.abs((c % W) - hx) + Math.abs(((c / W) | 0) - hy) < 6) continue;
+    p.apple = c;
+    p.apples.push(c);
+    return;
+  }
+  p.apple = -1;
+}
+
+function append(p: Plan, c: number): void {
+  p.heads.push(c);
+  p.body.push(c);
+  if (c !== p.apple) p.body.shift();
+  // the last stretch is planned exactly: an apple eaten there is not replaced
+  else if (p.stage !== Stage.Feed) p.apple = -1;
+  else spawnApple(p);
+}
+
+/** A plan for the minute with this text, starting at step start. Cheap: the work is in advance(). */
+function newPlan(text: string, stepMs: number, start: number, rnd: () => number): Plan {
+  const crash = Math.floor(CRASH_AT / stepMs);
+  return {
+    face: makeFace(text, rnd), start, crash, body0: [], heads: [], apples: [], done: crash - start < MIN_RUN,
+    rnd, stage: Stage.Dist, body: [], apple: -1, dHead: 0, dTail: 0, dQueue: new Int16Array(N),
+    task: Task.None, pending: null, dfs: null, tries: 0,
+  };
+}
+
+/** Distances to the digits, breadth-first from every pixel the snake can crash into. */
+function distances(p: Plan, until: number): void {
+  const f = p.face, q = p.dQueue, d = f.dist;
+  if (p.dTail === 0) {
+    // a crash target is a lit pixel with a free cell next to it
+    for (let y = f.y; y < f.y + DIGIT_H; y++) {
+      for (let x = f.x; x < f.x + f.w; x++) {
+        const c = y * W + x;
+        if (!f.lit[c]) continue;
+        for (let k = 0; k < 4; k++) {
+          const v = NB[c * 4 + k];
+          if (v >= 0 && !f.box[v]) { d[c] = 0; q[p.dTail++] = c; break; }
+        }
+      }
+    }
+  }
+  let h = p.dHead, t = p.dTail, n = 0;
+  while (h < t) {
+    if ((++n & 15) === 0 && Date.now() >= until) break;
+    const u = q[h++], du = d[u] + 1, b = u * 4;
+    for (let k = 0; k < 4; k++) {
+      const v = NB[b + k];
+      if (v < 0 || f.box[v] === 1 || d[v] !== FAR) continue;
+      d[v] = du;
+      q[t++] = v;
+    }
+  }
+  p.dHead = h;
+  p.dTail = t;
+  if (h >= t) p.stage = Stage.Place;
+}
+
+/** A short snake somewhere with room ahead and time enough to reach the digits. */
+function place(p: Plan): void {
+  const f = p.face, r = p.crash - p.start + 1;
+  p.stage = Stage.Feed;
+  for (let i = 0; i < 500; i++) {
+    const head = (p.rnd() * N) | 0, d = (p.rnd() * 4) | 0;
+    const back = d ^ 2;
+    const mid = NB[head * 4 + back], tail = mid >= 0 ? NB[mid * 4 + back] : -1;
+    if (tail < 0 || f.box[head] || f.box[mid] || f.box[tail]) continue;
+    let ok = true, c = head;
+    for (let k = 0; k < 4 && ok; k++) { c = NB[c * 4 + d]; ok = c >= 0 && !f.box[c]; }
+    if (!ok || crashDist(f, head, r) > r - 12) continue;
+    p.body0 = [tail, mid, head];
+    p.body = p.body0.slice();
+    spawnApple(p);
+    return;
+  }
+  p.done = true;
+}
+
+/** Should the snake stop eating and turn for the digits? */
+function timeToEnd(p: Plan): boolean {
+  const head = p.body[p.body.length - 1], r = remaining(p);
+  return r - crashDist(p.face, head, r) <= SLACK;
+}
+
+/** Eat apples: a way to the apple, then a check that the snake can still reach its own tail
+ * after eating it (then it cannot be trapped). With no safe way, follow the tail for a step. */
+function feed(p: Plan, until: number): void {
+  const f = p.face;
+  // another plan used the search in between: start this task again
+  if (p.task !== Task.None && owner !== p) p.task = Task.None;
+  if (p.task === Task.None) {
+    if (timeToEnd(p)) { p.stage = Stage.End; return; }
+    if (p.apple >= 0) { searchBegin(p, f, p.body, p.apple, null, -1); p.task = Task.Apple; }
+    else { searchBegin(p, f, p.body, p.body[0], null, -1); p.task = Task.Tail; }
+  }
+  if (!searchRun(until)) return;
+  if (p.task === Task.Apple) {
+    const path = searchPath();
+    if (path) {
+      // after eating, the snake is one longer and its tail has not moved on the last step
+      const after = p.body.concat(path).slice(path.length - 1);
+      p.pending = path;
+      searchBegin(p, f, after, after[0], null, -1);
+      p.task = Task.Safe;
+    } else {
+      searchBegin(p, f, p.body, p.body[0], null, -1);
+      p.task = Task.Tail;
+    }
+    return;
+  }
+  if (p.task === Task.Safe) {
+    if (sFound >= 0) {
+      const path = p.pending as number[];
+      p.pending = null;
+      p.task = Task.None;
+      for (let i = 0; i < path.length; i++) {
+        if (timeToEnd(p)) { p.stage = Stage.End; return; }
+        append(p, path[i]);
+      }
+      return;
+    }
+    p.pending = null;
+    searchBegin(p, f, p.body, p.body[0], null, -1);
+    p.task = Task.Tail;
+    return;
+  }
+  // Task.Tail
+  const path = searchPath();
+  p.task = Task.None;
+  if (path) append(p, path[0]);
+  else p.stage = Stage.End;
+}
+
+/** Where the head may go next, best first: on straight, away from its own body, a little
+ * random so no two minutes end the same. */
+function dfsOptions(p: Plan, occ: Uint8Array, c: number, from: number): number[] {
+  let d = 0;
+  for (; d < 4; d++) if (NB[from * 4 + d] === c) break;
+  const out: number[] = [], score: number[] = [];
+  for (const k of [d, (d + 1) & 3, (d + 3) & 3]) {
+    const v = NB[c * 4 + k];
+    if (v < 0) continue;
+    let touch = 0;
+    for (let j = 0; j < 4; j++) { const u = NB[v * 4 + j]; if (u >= 0 && u !== c && occ[u]) touch++; }
+    const sc = (k === d ? 1.2 : 0) - touch + p.rnd();
+    let i = out.length;
+    while (i > 0 && score[i - 1] < sc) i--;
+    out.splice(i, 0, v);
+    score.splice(i, 0, sc);
+  }
+  return out;
+}
+
+/** The last stretch: exactly the steps left, ending in a lit pixel, by depth-first search with
+ * the distance to the digits as the bound. An apple on the way is eaten and not replaced. */
+function endgame(p: Plan, until: number): void {
+  const f = p.face, r0 = remaining(p);
+  if (!p.dfs) {
+    const body = p.body.slice(), occ = new Uint8Array(N);
+    for (let k = 0; k < body.length; k++) occ[body[k]]++;
+    p.dfs = { body, occ, path: [], popped: [], order: [dfsOptions(p, occ, body[body.length - 1], body[body.length - 2])], idx: [0], apple: p.apple, nodes: 0 };
+  }
+  const s = p.dfs, body = s.body, occ = s.occ, path = s.path, popped = s.popped, order = s.order, idx = s.idx;
+  let ok = false, failed = false, n = 0;
+  while (true) {
+    if (++s.nodes > DFS_NODES) { failed = true; break; }
+    if ((++n & 15) === 0 && Date.now() >= until) return;
+    const d = path.length;
+    if (idx[d] >= order[d].length) {
+      if (d === 0) { failed = true; break; }
+      order.pop();
+      idx.pop();
+      const c = path.pop() as number;
+      body.pop();
+      occ[c]--;
+      const t = popped.pop() as number;
+      if (t < 0) s.apple = p.apple;
+      else { body.unshift(t); occ[t]++; }
+      continue;
+    }
+    const c = order[d][idx[d]++], r = r0 - d - 1;
+    if (r === 0) {
+      if (f.lit[c]) { path.push(c); ok = true; break; }
+      continue;
+    }
+    if (f.box[c] || crashDist(f, c, r) > r) continue;
+    const eat = c === s.apple;
+    if (occ[c] !== 0 && !(c === body[0] && occ[c] === 1 && !eat)) continue;
+    if (eat) { s.apple = -1; popped.push(-1); }
+    else { const t = body.shift() as number; occ[t]--; popped.push(t); }
+    const from = body[body.length - 1];
+    body.push(c);
+    occ[c]++;
+    path.push(c);
+    order.push(dfsOptions(p, occ, c, from));
+    idx.push(0);
+  }
+  p.dfs = null;
+  if (ok) {
+    for (let i = 0; i < path.length; i++) append(p, path[i]);
+    p.done = true;
+    return;
+  }
+  // no luck: aim a step earlier each time, which also lets the other half of the pixels in
+  if (failed && ++p.tries < DFS_TRIES) p.crash--;
+  if (failed && p.tries >= DFS_TRIES) {
+    // no exact way found: crash as soon as it can, and blink a little longer
+    p.stage = Stage.Late;
+    searchBegin(p, f, p.body, -1, f.lit, -1);
+  }
+}
+
+function late(p: Plan, until: number): void {
+  if (owner !== p) searchBegin(p, p.face, p.body, -1, p.face.lit, -1);
+  if (!searchRun(until)) return;
+  const path = searchPath();
+  if (path) for (let i = 0; i < path.length; i++) append(p, path[i]);
+  p.crash = p.start + p.heads.length - 1;
+  p.done = true;
+}
+
+/** Plan on until the clock passes until (always a little, however late it is). */
+function advance(p: Plan, until: number): void {
+  do {
+    if (p.done) return;
+    if (p.stage === Stage.Dist) distances(p, until);
+    else if (p.stage === Stage.Place) place(p);
+    else if (p.stage === Stage.Feed) feed(p, until);
+    else if (p.stage === Stage.End) endgame(p, until);
+    else late(p, until);
+  } while (Date.now() < until);
+}
+
+// ---- end planner -----------------------------------------------------------------------------
+
+// ---- drawing ---------------------------------------------------------------------------------
+
+const PALETTE = ["none", "#EBEBE1", "#3CC346", "#9BFF6E", "#E63232"];
+const SYMBOLS = ".dsha";
+const [EMPTY, DIGIT, SNAKE, HEAD, APPLE] = [0, 1, 2, 3, 4].map((i) => SYMBOLS.charCodeAt(i));
+const HEAD_XPM = ["! XPM2", W + " " + H + " " + PALETTE.length + " 1", ...PALETTE.map((c, i) => SYMBOLS[i] + " c " + c), ""].join("\\n");
+// The picture is kept as XPM text, row after row with an escaped "\n" between: a loop over the
+// whole panel costs over 100 ms on the bar, so a frame only rewrites the cells that change.
+const out: number[] = new Array(N + (H - 1) * 2).fill(EMPTY);
+for (let y = 1; y < H; y++) { out[y * (W + 2) - 2] = 92; out[y * (W + 2) - 1] = 110; }
+const at = (c: number): number => c + ((c / W) | 0) * 2;
+let shownFace: Face | null = null;
+/** Cells painted with the snake or the apple, to put back next frame. */
+let painted: number[] = [];
+
+function paint(f: Face, body: number[], apple: number, snake: boolean): string {
+  // the crashed head covers a lit pixel: put the digit back under it
+  for (let i = 0; i < painted.length; i++) out[at(painted[i])] = shownFace && shownFace.lit[painted[i]] ? DIGIT : EMPTY;
+  painted = [];
+  if (shownFace !== f) {
+    const old = shownFace;
+    if (old) for (let y = old.y; y < old.y + DIGIT_H; y++) for (let x = old.x; x < old.x + old.w; x++) out[at(y * W + x)] = EMPTY;
+    for (let y = f.y; y < f.y + DIGIT_H; y++) for (let x = f.x; x < f.x + f.w; x++) if (f.lit[y * W + x]) out[at(y * W + x)] = DIGIT;
+    shownFace = f;
+  }
+  if (apple >= 0) { out[at(apple)] = APPLE; painted.push(apple); }
+  if (snake) {
+    for (let k = 0; k < body.length; k++) { out[at(body[k])] = SNAKE; painted.push(body[k]); }
+    if (body.length) out[at(body[body.length - 1])] = HEAD;
+  }
+  return HEAD_XPM + String.fromCharCode.apply(null, out);
+}
+
+async function draw(body: string): Promise<void> {
+  const r = await fetch(`${API}/display/draw`, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+  if (!r.ok) throw new Error(`draw: HTTP ${r.status}`);
+}
+function clear(): Promise<unknown> {
+  return fetch(`${API}/display/draw`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ application_name: APP }) });
+}
+
+async function readSettings(): Promise<Record<string, unknown> | null> {
+  try {
+    const r = await fetch(`${API}/apps/settings?app_id=${encodeURIComponent(APP)}`);
+    if (r.ok) return ((await r.json()) as { values?: Record<string, unknown> }).values ?? null;
+  } catch (e) {}
+  return null;
+}
+
+/** The runtime fixes Date's time zone when the app starts; the bar's own zone is read instead,
+ * so a zone change or a DST switch shows without a restart. */
+let zoneS = -new Date().getTimezoneOffset() * 60;
+async function readZone(): Promise<void> {
+  try {
+    const r = await fetch(`${API}/time/timezone`);
+    const m = r.ok ? /^([+-])(\d\d):(\d\d)$/.exec(((await r.json()) as { offset?: string }).offset ?? "") : null;
+    if (m) zoneS = (m[1] === "-" ? -1 : 1) * (+m[2] * 3600 + +m[3] * 60);
+  } catch (e) {}
+}
+
+declare const busy: { display?: { clear?: (display: string) => void } } | undefined;
+/** Some firmware keeps its "Loading..." screen under the app's elements until the app shows
+ * text of its own; clearing the text hides it. */
+function hideLoading(): void {
+  try {
+    if (typeof busy !== "undefined") busy?.display?.clear?.("both");
+  } catch (e) {}
+}
+
+// ---- the clock -------------------------------------------------------------------------------
+
+const POLL_EVERY = 10;
+const SPEEDS: Record<string, number> = { slow: 150, normal: 100, fast: 80 };
+const BLINK = 200;
+/** Planning stops this long before a frame is due. */
+const MARGIN = 8;
+/** With this many steps planned ahead of the snake, planning takes it easy: CALM_SLICE ms a frame. */
+const AHEAD = 40;
+const CALM_SLICE = 15;
+
+interface Look { hour24: boolean; stepMs: number }
+
+function timeText(minute: number, hour24: boolean): string {
+  const day = ((minute % 1440) + 1440) % 1440;
+  const h = (day / 60) | 0, m = day % 60;
+  const mm = (m < 10 ? "0" : "") + m;
+  if (hour24) return (h < 10 ? "0" : "") + h + ":" + mm;
+  return (h % 12 || 12) + ":" + mm;
+}
+
+interface Slot { minute: number; stepMs: number; plan: Plan }
+
+function main(): void {
+  hideLoading();
+  const look: Look = { hour24: true, stepMs: SPEEDS.normal };
+  const applySettings = (v: Record<string, unknown>): void => {
+    look.hour24 = v.time !== "12h";
+    look.stepMs = SPEEDS[v.speed as string] ?? SPEEDS.normal;
+  };
+
+  let cur: Slot | null = null, next: Slot | null = null;
+  // the snake as played so far
+  let body: number[] = [], ai = 0, hi = 0;
+  let lastKey = "";
+  let stopped = false, busyDraw = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const fits = (s: Slot | null, minute: number): s is Slot =>
+    s !== null && s.minute === minute && s.stepMs === look.stepMs && s.plan.face.text === timeText(minute, look.hour24);
+
+  const begin = (s: Slot): void => {
+    cur = s;
+    body = s.plan.body0.slice();
+    ai = 0;
+    hi = 0;
+  };
+
+  const frame = (): void => {
+    if (stopped || busyDraw) return;
+    const now = Date.now() + zoneS * 1000;
+    const minute = Math.floor(now / 60000), ms = now - minute * 60000;
+    if (!fits(cur, minute)) {
+      if (fits(next, minute)) begin(next);
+      // started mid-minute, or the settings changed: a fresh snake for what is left of it
+      else begin({ minute, stepMs: look.stepMs, plan: newPlan(timeText(minute, look.hour24), look.stepMs, Math.ceil(ms / look.stepMs) + 8, Math.random) });
+      next = null;
+    }
+    const s = cur as Slot, p = s.plan;
+    const step = Math.floor(ms / s.stepMs);
+    // a plan made at start-up places its snake a little later
+    if (hi === 0 && body.length !== p.body0.length) body = p.body0.slice();
+    // catch up with the plan; a plan running late makes the snake wait
+    while (hi < p.heads.length && p.start + hi <= step) {
+      const c = p.heads[hi++];
+      body.push(c);
+      if (c === p.apples[ai]) ai++;
+      else body.shift();
+    }
+    const crashed = p.done && body.length > 0 && hi === p.heads.length && p.start + hi - 1 >= p.crash;
+    const crashMs = (p.crash + 1) * s.stepMs;
+    const hidden = crashed && Math.floor((ms - crashMs) / BLINK) % 2 === 0;
+    const key = s.minute + "/" + hi + "/" + ai + "/" + hidden;
+    let req: string | null = null;
+    if (key !== lastKey) {
+      lastKey = key;
+      const data = paint(p.face, body, ai < p.apples.length ? p.apples[ai] : -1, !hidden);
+      req = '{"application_name":"' + APP + '","priority":50,"elements":[{"id":"f","type":"xpmbitmap","x":0,"y":0,"align":"top_left","data":"' + data + '"}]}';
+    }
+    if (req) {
+      busyDraw = true;
+      draw(req).catch(() => {}).then(() => {
+        busyDraw = false;
+        idle();
+      });
+    } else idle();
+  };
+
+  /** Plan until the next frame is due, then sleep to it. */
+  const idle = (): void => {
+    if (stopped) return;
+    const s = cur as Slot;
+    const now = Date.now() + zoneS * 1000;
+    const minute = Math.floor(now / 60000), ms = now - minute * 60000;
+    let due = Math.min((Math.floor(ms / s.stepMs) + 1) * s.stepMs, 60000);
+    if (ms >= (s.plan.crash + 1) * s.stepMs) due = Math.min(60000, (Math.floor(ms / BLINK) + 1) * BLINK);
+    const wake = Date.now() + (due - ms) + 3;
+    // a plan well ahead of the snake gets a short slice, so a long one cannot push a frame back
+    const ahead = s.plan.start + s.plan.heads.length - Math.floor(ms / s.stepMs);
+    const until = Math.min(wake - MARGIN, s.plan.done || ahead > AHEAD ? Date.now() + CALM_SLICE : wake);
+    if (until - Date.now() < 4) { /* no time to plan before this frame */ }
+    else if (!s.plan.done) advance(s.plan, until);
+    else if (s.minute === minute) {
+      if (!next || next.minute !== minute + 1 || next.stepMs !== look.stepMs || next.plan.face.text !== timeText(minute + 1, look.hour24)) {
+        next = { minute: minute + 1, stepMs: look.stepMs, plan: newPlan(timeText(minute + 1, look.hour24), look.stepMs, 0, Math.random) };
+      }
+      advance(next.plan, until);
+    }
+    timer = setTimeout(frame, Math.max(0, wake - Date.now()));
+  };
+
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  const poll = (): void => {
+    if (stopped) return;
+    Promise.all([readSettings(), readZone()]).then(([v]) => {
+      if (v) applySettings(v);
+      if (!stopped) pollTimer = setTimeout(poll, POLL_EVERY * 1000);
+    });
+  };
+
+  const unbind = listen("input", (ev) => {
+    if (stopped) return;
+    if (ev.key === "back" && ev.action === "short") {
+      // every timer goes, or the app would stay alive behind an empty screen
+      stopped = true;
+      clearTimeout(timer);
+      clearTimeout(pollTimer);
+      // elements outlive the app unless they are cleared
+      clear().catch(() => {}).then(() => unbind());
+    }
+  });
+
+  Promise.all([readSettings(), readZone()]).then(([v]) => {
+    if (stopped) return;
+    if (v) applySettings(v);
+    frame();
+    pollTimer = setTimeout(poll, POLL_EVERY * 1000);
+  });
+}
+
+main();

@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "id": "me.negenii.snake-clock",
+  "name": "Snake Clock",
+  "version": "1.0.0",
+  "api_version": "27.15.0",
+  "description": "A clock with a snake that crawls around it.",
+  "author": "negenii",
+  "heap_size_kib": 512
+}

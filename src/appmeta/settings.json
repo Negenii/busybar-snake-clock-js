@@ -1,0 +1,25 @@
+{
+  "format_version": 1,
+  "version": 1,
+  "fields": {
+    "time": {
+      "label": "Time",
+      "type": "enum",
+      "default": "24h",
+      "options": [
+        { "value": "12h", "label": "12h" },
+        { "value": "24h", "label": "24h" }
+      ]
+    },
+    "speed": {
+      "label": "Speed",
+      "type": "enum",
+      "default": "normal",
+      "options": [
+        { "value": "slow", "label": "Slow" },
+        { "value": "normal", "label": "Normal" },
+        { "value": "fast", "label": "Fast" }
+      ]
+    }
+  }
+}
