@@ -572,9 +572,29 @@ function advance(p: Plan, until: number): void {
 
 // ---- drawing ---------------------------------------------------------------------------------
 
-const PALETTE = ["none", "#EBEBE1", "#3CC346", "#9BFF6E", "#E63232"];
-const SYMBOLS = ".dsha";
-const [EMPTY, DIGIT, SNAKE, HEAD, APPLE] = [0, 1, 2, 3, 4].map((i) => SYMBOLS.charCodeAt(i));
+// the apple's glow: 16 shades of its red, dark to full
+const RED = [0xe6, 0x32, 0x32];
+const SHADES = 16;
+const shade = (k: number): string => "#" + RED.map((v) => Math.round(v * k).toString(16).padStart(2, "0")).join("").toUpperCase();
+// the head's glow: four shades of its green; the crash: six shades of yellow
+const GREEN = [0x9b, 0xff, 0x6e];
+const GREENS = [0.1, 0.18, 0.26, 0.34].map((k) => "#" + GREEN.map((v) => Math.round(v * k).toString(16).padStart(2, "0")).join("").toUpperCase());
+const YELLOW = [0xff, 0xd2, 0x4b];
+const FLASH = [0.06, 0.12, 0.2, 0.3, 0.45, 0.65].map((k) => "#" + YELLOW.map((v) => Math.round(v * k).toString(16).padStart(2, "0")).join("").toUpperCase());
+const PALETTE = ["none", "#EBEBE1", "#3CC346", "#9BFF6E", "#E63232", ...Array.from({ length: SHADES }, (_, i) => shade((i + 1) / SHADES)), ...GREENS, ...FLASH];
+const SYMBOLS = ".dsha0123456789ABCDEFGHIJKLMNOP";
+/** The symbol of the head's green at brightness k, 0.1..0.34. */
+const GREEN_AT = (k: number): number => SYMBOLS.charCodeAt(21 + Math.max(0, Math.min(3, Math.round((k - 0.1) / 0.08))));
+/** The crash glow's yellow at brightness k, 0..0.65 (0 is none). */
+const FLASH_AT = (k: number): number => {
+  if (k < 0.04) return 0;
+  let i = 0;
+  while (i < 5 && Math.abs([0.06, 0.12, 0.2, 0.3, 0.45, 0.65][i + 1] - k) < Math.abs([0.06, 0.12, 0.2, 0.3, 0.45, 0.65][i] - k)) i++;
+  return SYMBOLS.charCodeAt(25 + i);
+};
+const [EMPTY, DIGIT, SNAKE, HEAD] = [0, 1, 2, 3].map((i) => SYMBOLS.charCodeAt(i));
+/** The symbol of the red at brightness k, 0..1. */
+const RED_AT = (k: number): number => SYMBOLS.charCodeAt(5 + Math.max(0, Math.min(SHADES - 1, Math.round(k * SHADES) - 1)));
 const HEAD_XPM = ["! XPM2", W + " " + H + " " + PALETTE.length + " 1", ...PALETTE.map((c, i) => SYMBOLS[i] + " c " + c), ""].join("\\n");
 // The picture is kept as XPM text, row after row with an escaped "\n" between: a loop over the
 // whole panel costs over 100 ms on the bar, so a frame only rewrites the cells that change.
@@ -585,7 +605,32 @@ let shownFace: Face | null = null;
 /** Cells painted with the snake or the apple, to put back next frame. */
 let painted: number[] = [];
 
-function paint(f: Face, body: number[], apple: number, snake: boolean): string {
+/** The apple breathes once every PULSE_MS, and flares up for FLARE_MS when it appears. */
+const PULSE_MS = 1600, FLARE_MS = 500;
+/** Apple, side and corner brightness `age` ms after the apple appeared. */
+function glowAt(age: number): number[] {
+  const u = 0.5 - 0.5 * Math.cos((2 * Math.PI * age) / PULSE_MS);
+  const flare = age < FLARE_MS ? 1 - age / FLARE_MS : 0;
+  return [RED_AT(0.75 + 0.25 * Math.max(u, flare)), RED_AT(0.15 + 0.2 * u + 0.3 * flare), RED_AT(0.06 + 0.08 * u + 0.15 * flare)];
+}
+const SIDES = [[1, 0], [-1, 0], [0, 1], [0, -1]], CORNERS = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+/** The head's glow, side and corner, breathing with the apple's. */
+function headGlowAt(t: number): number[] {
+  const u = 0.5 - 0.5 * Math.cos((2 * Math.PI * t) / PULSE_MS);
+  return [GREEN_AT(0.26 + 0.08 * u), GREEN_AT(0.1 + 0.08 * u)];
+}
+/** The crash: a yellow glow around the impact, like the apple's and the head's but wider. It
+ * flares up for FLASH_MS, then breathes until the minute ends, and stays on the side the snake
+ * came from: the digit it hit is a wall. */
+const FLASH_MS = 500, FLASH_R = 3;
+const FLASH_D = [0, 0.65, 0.3, 0.12];
+function flashAt(d: number, age: number): number {
+  const flare = age < FLASH_MS ? 1 - age / FLASH_MS : 0;
+  const u = 0.5 - 0.5 * Math.cos((2 * Math.PI * age) / PULSE_MS);
+  return FLASH_AT(FLASH_D[d] * (0.55 + 0.2 * u + 0.45 * flare));
+}
+
+function paint(f: Face, body: number[], apple: number, snake: boolean, glow: number[], headGlow: number[] | null, crash: number, crashFrom: number, crashAge: number): string {
   // the crashed head covers a lit pixel: put the digit back under it
   for (let i = 0; i < painted.length; i++) out[at(painted[i])] = shownFace && shownFace.lit[painted[i]] ? DIGIT : EMPTY;
   painted = [];
@@ -595,7 +640,44 @@ function paint(f: Face, body: number[], apple: number, snake: boolean): string {
     for (let y = f.y; y < f.y + DIGIT_H; y++) for (let x = f.x; x < f.x + f.w; x++) if (f.lit[y * W + x]) out[at(y * W + x)] = DIGIT;
     shownFace = f;
   }
-  if (apple >= 0) { out[at(apple)] = APPLE; painted.push(apple); }
+  if (apple >= 0) {
+    out[at(apple)] = glow[0];
+    painted.push(apple);
+    // the glow only on dark cells: the time and the snake stay on top of it
+    const ax = apple % W, ay = (apple / W) | 0;
+    for (const [ring, k] of [[SIDES, 1], [CORNERS, 2]] as [number[][], number][]) {
+      for (const [dx, dy] of ring) {
+        const x = ax + dx, y = ay + dy, c = y * W + x;
+        if (x < 0 || x >= W || y < 0 || y >= H || f.lit[c]) continue;
+        out[at(c)] = glow[k];
+        painted.push(c);
+      }
+    }
+  }
+  // glow and flash only on dark cells, under the snake
+  const dark = (x: number, y: number): number => (x < 0 || x >= W || y < 0 || y >= H || f.lit[y * W + x] ? -1 : y * W + x);
+  if (snake && headGlow && body.length) {
+    const hx = body[body.length - 1] % W, hy = (body[body.length - 1] / W) | 0;
+    for (const [ring, k] of [[SIDES, 0], [CORNERS, 1]] as [number[][], number][]) {
+      for (const [dx, dy] of ring) {
+        const c = dark(hx + dx, hy + dy);
+        if (c >= 0 && out[at(c)] === EMPTY) { out[at(c)] = headGlow[k]; painted.push(c); }
+      }
+    }
+  }
+  if (crash >= 0 && crashAge >= 0) {
+    const cx = crash % W, cy = (crash / W) | 0;
+    // the way the snake was heading: nothing goes past the wall it hit
+    const mx = crashFrom >= 0 ? cx - (crashFrom % W) : 0, my = crashFrom >= 0 ? cy - ((crashFrom / W) | 0) : 0;
+    for (let dy = -FLASH_R; dy <= FLASH_R; dy++) {
+      for (let dx = -FLASH_R; dx <= FLASH_R; dx++) {
+        if (dx * mx + dy * my > 0) continue;
+        const d = Math.abs(dx) + Math.abs(dy), c = d && d <= FLASH_R ? dark(cx + dx, cy + dy) : -1;
+        const sym = c >= 0 ? flashAt(d, crashAge) : 0;
+        if (sym) { out[at(c)] = sym; painted.push(c); }
+      }
+    }
+  }
   if (snake) {
     for (let k = 0; k < body.length; k++) { out[at(body[k])] = SNAKE; painted.push(body[k]); }
     if (body.length) out[at(body[body.length - 1])] = HEAD;
@@ -674,6 +756,7 @@ function main(): void {
   // the snake as played so far
   let body: number[] = [], ai = 0, hi = 0;
   let lastKey = "";
+  let glowApple = -1, glowFrom = 0; // the apple on screen, and when it appeared
   let stopped = false, busyDraw = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -713,11 +796,16 @@ function main(): void {
     const crashed = p.done && body.length > 0 && hi === p.heads.length && p.start + hi - 1 >= p.crash;
     const crashMs = (p.crash + 1) * s.stepMs;
     const hidden = crashed && Math.floor((ms - crashMs) / BLINK) % 2 === 0;
-    const key = s.minute + "/" + hi + "/" + ai + "/" + hidden;
+    const apple = ai < p.apples.length && p.appleFrom[ai] <= hi ? p.apples[ai] : -1;
+    if (apple !== glowApple) { glowApple = apple; glowFrom = now; }
+    const glow = glowAt(now - glowFrom), headGlow = crashed ? null : headGlowAt(now);
+    const crashAge = crashed ? ms - crashMs : -1, crashCell = crashed ? body[body.length - 1] : -1;
+    const crashFrom = crashed && body.length > 1 ? body[body.length - 2] : -1;
+    const key = s.minute + "/" + hi + "/" + ai + "/" + hidden + "/" + glow.join(",") + "/" + headGlow + "/" + Math.floor(crashAge / BLINK);
     let req: string | null = null;
     if (key !== lastKey) {
       lastKey = key;
-      const data = paint(p.face, body, ai < p.apples.length && p.appleFrom[ai] <= hi ? p.apples[ai] : -1, !hidden);
+      const data = paint(p.face, body, apple, !hidden, glow, headGlow, crashCell, crashFrom, crashAge);
       req = '{"application_name":"' + APP + '","priority":50,"elements":[{"id":"f","type":"xpmbitmap","x":0,"y":0,"align":"top_left","data":"' + data + '"}]}';
     }
     if (req) {
@@ -736,7 +824,8 @@ function main(): void {
     const now = Date.now() + zoneS * 1000;
     const minute = Math.floor(now / 60000), ms = now - minute * 60000;
     let due = Math.min((Math.floor(ms / s.stepMs) + 1) * s.stepMs, 60000);
-    if (ms >= (s.plan.crash + 1) * s.stepMs) due = Math.min(60000, (Math.floor(ms / BLINK) + 1) * BLINK);
+    const crashMs = (s.plan.crash + 1) * s.stepMs;
+    if (ms >= crashMs) due = Math.min(60000, (Math.floor(ms / BLINK) + 1) * BLINK);
     const wake = Date.now() + (due - ms) + 3;
     // a plan well ahead of the snake gets a short slice, so a long one cannot push a frame back
     const ahead = s.plan.start + s.plan.heads.length - Math.floor(ms / s.stepMs);
